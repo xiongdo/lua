@@ -44,7 +44,8 @@ static const char *const luaX_tokens [] = {
     "return", "then", "true", "until", "while",
     "//", "..", "...", "==", ">=", "<=", "~=",
     "<<", ">>", "::", "<eof>",
-    "<number>", "<integer>", "<name>", "<string>"
+    "<number>", "<integer>", "<name>", "<string>",
+    "?.", "?[", "?:"
 };
 
 
@@ -537,6 +538,7 @@ static int llex (LexState *ls, SemInfo *seminfo) {
           return TK_SAFESQ;
         if (check_next1(ls, ':'))
           return TK_SAFEDB;
+        return '?';
       }
       case '0': case '1': case '2': case '3': case '4':
       case '5': case '6': case '7': case '8': case '9': {

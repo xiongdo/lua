@@ -151,6 +151,7 @@ static TString *str_checkname (LexState *ls) {
 
 static void init_exp (expdesc *e, expkind k, int i) {
   e->f = e->t = NO_JUMP;
+  e->scjumps = NO_JUMP;
   e->k = k;
   e->u.info = i;
 }
@@ -828,18 +829,6 @@ static void fieldsel (LexState *ls, expdesc *v) {
 }
 
 
-static int fieldselsafe(LexState* ls, expdesc* v) {
-  /* fieldsel -> ['?.'] NAME */
-  FuncState* fs = ls->fs;
-  expdesc key;
-  int pc = luaK_goifnotnil(fs, v);
-  luaX_next(ls);  /* skip the dot or colon */
-  codename(ls, &key);
-  luaK_indexed(fs, v, &key);
-  return pc;
-}
-
-
 static void yindex (LexState *ls, expdesc *v) {
   /* index -> '[' expr ']' */
   luaX_next(ls);  /* skip the '[' */
@@ -900,6 +889,8 @@ static void closelistfield (FuncState *fs, ConsControl *cc) {
 
 static void lastlistfield (FuncState *fs, ConsControl *cc) {
   if (cc->tostore == 0) return;
+  if (cc->v.k == VCALL && cc->v.scjumps != NO_JUMP)
+    luaK_setoneret(fs, &cc->v);  /* safe call in open field yields one value */
   if (hasmultret(cc->v.k)) {
     luaK_setmultret(fs, &cc->v);
     luaK_setlist(fs, cc->t->u.info, cc->na, LUA_MULTRET);
@@ -1055,7 +1046,9 @@ static void funcargs (LexState *ls, expdesc *f) {
         args.k = VVOID;
       else {
         explist(ls, &args);
-        if (hasmultret(args.k))
+        if (args.k == VCALL && args.scjumps != NO_JUMP)
+          luaK_setoneret(fs, &args);  /* safe call in open arg yields one value */
+        else if (hasmultret(args.k))
           luaK_setmultret(fs, &args);
       }
       check_match(ls, ')', '(', line);
@@ -1125,8 +1118,7 @@ static void suffixedexp (LexState *ls, expdesc *v) {
   /* suffixedexp ->
        primaryexp { '.' NAME | '[' exp ']' | ':' NAME funcargs | funcargs } */
   FuncState *fs = ls->fs;
-  int jump = 0;
-  int pcs[20];
+  int scjumps = NO_JUMP;  /* short-circuit jumps of safe suffixes */
   primaryexp(ls, v);
   for (;;) {
     switch (ls->t.token) {
@@ -1154,38 +1146,44 @@ static void suffixedexp (LexState *ls, expdesc *v) {
         funcargs(ls, v);
         break;
       }
-      case TK_SAFEINDEX: {
-        pcs[jump++] = fieldselsafe(ls, v);
+      case TK_SAFEINDEX: {  /* '?.' NAME */
+        expdesc key;
+        luaK_concat(fs, &scjumps, luaK_safetest(fs, v));
+        luaX_next(ls);  /* skip '?.' */
+        codename(ls, &key);
+        luaK_indexed(fs, v, &key);
         break;
       }
-      case TK_SAFESQ: {
+      case TK_SAFESQ: {  /* '?[' exp ']' */
         expdesc key;
-        pcs[jump++] = luaK_goifnotnil(fs, v);
+        luaK_concat(fs, &scjumps, luaK_safetest(fs, v));
         yindex(ls, &key);
         luaK_indexed(fs, v, &key);
         break;
       }
-      case TK_SAFEDB: {
+      case TK_SAFEDB: {  /* '?:' NAME funcargs */
         expdesc key;
-        luaX_next(ls);
+        luaK_concat(fs, &scjumps, luaK_safetest(fs, v));
+        luaX_next(ls);  /* skip '?:' */
         codename(ls, &key);
-        pcs[jump++] = luaK_selfsafe(fs, v, &key);
+        luaK_self(fs, v, &key);
         funcargs(ls, v);
         break;
       }
       default: {
-        if (jump) {
-          for (int i = 0; i < jump; ++i) {
-            int pc = pcs[i];
-            luaK_fixjump(fs, pc, v);
-          }
-          v->t = v->f = NO_JUMP;
-          if (v->k != VCALL)
+        if (scjumps != NO_JUMP) {
+          if (v->k == VCALL)  /* call tail resolves its jumps when adjusted */
+            v->scjumps = scjumps;
+          else {  /* single-value tail: merge normal and nil paths in register */
+            int res, endjump;
             luaK_exp2nextreg(fs, v);
-          else
-            v->jump = jump;
+            res = v->u.info;
+            endjump = luaK_jump(fs);
+            luaK_patchtohere(fs, scjumps);
+            luaK_codeABC(fs, OP_LOADNIL, res, 0, 0);
+            luaK_patchtohere(fs, endjump);
+          }
         }
-        else v->jump = 0;
         return;
       }
     }
@@ -1858,10 +1856,8 @@ static void exprstat (LexState *ls) {
     restassign(ls, &v, 1);
   }
   else {  /* stat -> func */
-    Instruction *inst;
     check_condition(ls, v.v.k == VCALL, "syntax error");
-    inst = &getinstruction(fs, &v.v);
-    SETARG_C(*inst, 1);  /* call statement uses no results */
+    luaK_setreturns(fs, &v.v, 0);  /* call statement uses no results */
   }
 }
 
@@ -1877,6 +1873,22 @@ static void retstat (LexState *ls) {
   else {
     nret = explist(ls, &e);  /* optional return values */
     if (hasmultret(e.k)) {
+      if (e.k == VCALL && e.scjumps != NO_JUMP) {
+        Instruction *call = &getinstruction(fs, &e);
+        int ra = GETARG_A(*call);
+        int nprev = ra - first;  /* earlier results in 'first..ra-1' */
+        SETARG_C(*call, 0);  /* normal path returns all call results */
+        if (nret == 1 && !fs->bl->insidetbc && ra == first) {  /* tail call? */
+          SET_OPCODE(*call, OP_TAILCALL);
+        }
+        luaK_ret(fs, first, LUA_MULTRET);
+        luaK_patchtohere(fs, e.scjumps);  /* short-circuit path returns nil */
+        luaK_codeABC(fs, OP_LOADNIL, ra, 0, 0);
+        luaK_codeABC(fs, OP_RETURN, first, nprev + 2, 0);
+        e.scjumps = NO_JUMP;
+        testnext(ls, ';');
+        return;
+      }
       luaK_setmultret(fs, &e);
       if (e.k == VCALL && nret == 1 && !fs->bl->insidetbc) {  /* tail call? */
         SET_OPCODE(getinstruction(fs,&e), OP_TAILCALL);
